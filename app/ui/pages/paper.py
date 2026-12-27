@@ -100,6 +100,19 @@ class PaperPage(Page):
         background.layout().addLayout(row(self.margin_frame))
         layout.addWidget(background)
 
+        # Разворот
+        spread = group("Разворот")
+        self.spread_check = check("Разворот (2 страницы рядом)", self.settings.spread,
+                                  self._on_change)
+        spread.layout().addLayout(row(self.spread_check))
+        self.spread_gap = labeled_spin("Зазор между страницами", self.settings.spread_gap_mm,
+                                       0, 60, 1, 1, " мм", self._on_change)
+        spread.layout().addWidget(self.spread_gap)
+        self.spread_info = label("Текст идёт сплошным потоком: сначала левая "
+                                 "страница, затем правая.", "muted", wrap=True)
+        spread.layout().addLayout(row(self.spread_info))
+        layout.addWidget(spread)
+
         # Рабочая область
         area = group("Рабочая область")
         self.area_info = label("", "muted", wrap=True)
@@ -158,6 +171,8 @@ class PaperPage(Page):
         settings.grid_step_mm = self.grid_step.value()
         settings.ruled_step_mm = self.ruled_step.value()
         settings.show_margin_frame = self.margin_frame.isChecked()
+        settings.spread = self.spread_check.isChecked()
+        settings.spread_gap_mm = self.spread_gap.value()
         return settings
 
     # --- обработчики ------------------------------------------------------
@@ -185,6 +200,7 @@ class PaperPage(Page):
 
     def _on_change(self, _value=None) -> None:
         self.settings = self._read_controls()
+        self.spread_gap.set_enabled(self.spread_check.isChecked())
         self._refresh_preview()
         self._refresh_info()
         self._save_timer.start(200)
@@ -218,6 +234,9 @@ class PaperPage(Page):
         self.grid_step.set_value(self.settings.grid_step_mm)
         self.ruled_step.set_value(self.settings.ruled_step_mm)
         self.margin_frame.setChecked(self.settings.show_margin_frame)
+        self.spread_check.setChecked(self.settings.spread)
+        self.spread_gap.set_value(self.settings.spread_gap_mm)
+        self.spread_gap.set_enabled(self.settings.spread)
         custom = self.settings.format_key == "custom"
         self.custom_width.set_enabled(custom)
         self.custom_height.set_enabled(custom)
@@ -233,9 +252,11 @@ class PaperPage(Page):
         width, height = self.settings.base_size()
         sheet_width, sheet_height = self.settings.sheet_size()
         work = self.settings.work_rect()
+        source = (f"Разворот: 2 × {width:g}×{height:g} мм"
+                  if self.settings.spread else f"Лист: {width:g}×{height:g} мм")
         self.orientation_info.setText(
             f"{self.settings.rotation_label}\n"
-            f"Лист: {width:g}×{height:g} мм → на столе {sheet_width:g}×{sheet_height:g} мм"
+            f"{source} → на столе {sheet_width:g}×{sheet_height:g} мм"
         )
         self.area_info.setText(f"Рабочая область: {work.width:g}×{work.height:g} мм")
         fits = (sheet_width <= self.work_width_mm + 1e-6

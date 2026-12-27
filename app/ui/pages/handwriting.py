@@ -289,11 +289,22 @@ class HandwritingPage(Page):
         return f"{prefix}-{int(time.time() * 1000) % 10_000_000}"
 
     # --- обработчики параметров -----------------------------------------
+    def _refresh_previews(self) -> None:
+        """Мгновенно обновляет пример строки и «живой» глиф."""
+        self._refresh_sample()
+        self._refresh_glyph_preview()
+
+    def _refresh_glyph_preview(self) -> None:
+        char = self.char_edit.text()
+        if len(char) == 1 and self.glyph_canvas.glyph is not None:
+            self.glyph_canvas.set_glyph_live(self.profile.naturalness, char)
+
     def _make_naturalness_handler(self, key: str):
         def handler(value: float) -> None:
             if self._updating:
                 return
             setattr(self.profile.naturalness, key, value)
+            self._refresh_previews()
             self._schedule_commit()
 
         return handler
@@ -302,6 +313,7 @@ class HandwritingPage(Page):
         if self._updating:
             return
         self.profile.naturalness.variant_mode = self.variant_mode.currentData()
+        self._refresh_previews()
         self._schedule_commit()
 
     def _on_metric_changed(self, _value: float) -> None:
@@ -310,12 +322,14 @@ class HandwritingPage(Page):
         self.profile.size_mm = self.size_mm.value()
         self.profile.line_spacing = self.line_spacing.value()
         self.profile.space_factor = self.space_factor.value()
+        self._refresh_previews()
         self._schedule_commit()
 
     def _on_alignment(self, _index: int) -> None:
         if self._updating:
             return
         self.profile.alignment = self.alignment.currentData()
+        self._refresh_previews()
         self._schedule_commit()
 
     # --- глифы ------------------------------------------------------------
@@ -346,9 +360,9 @@ class HandwritingPage(Page):
             self.char_edit.setText(char)
             if char and char in self.profile.glyphs:
                 glyph = self.profile.glyphs[char]
-                self.glyph_canvas.set_glyph(glyph, self.variant_combo.currentData() or 0)
                 self._refresh_variant_combo(char)
                 variant_index = self.variant_combo.currentData() or 0
+                self.glyph_canvas.set_glyph(glyph, variant_index, char)
                 variant = glyph.variants[variant_index % len(glyph.variants)]
                 self.strokes_edit.setPlainText(strokes_to_text(variant.strokes))
                 self.advance_spin.set_value(glyph.advance)
@@ -365,6 +379,8 @@ class HandwritingPage(Page):
                 self.glyph_status.setText("Новый символ: задайте штрихи и нажмите «Сохранить штрихи».")
         finally:
             self._updating = False
+        # «живой» предпросмотр выбранного символа с текущими параметрами
+        self._refresh_glyph_preview()
 
     def _refresh_variant_combo(self, char: str | None) -> None:
         self.variant_combo.blockSignals(True)

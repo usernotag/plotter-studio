@@ -4,7 +4,8 @@ import math
 
 from app.core.document import Document
 from app.core.geometry import Rect, rotate_point
-from app.core.glyphs import UNKNOWN_GLYPH, glyph_for, parse_strokes_text, strokes_to_text
+from app.core.glyphs import (UNKNOWN_GLYPH, builtin_glyphs, glyph_for,
+                             parse_strokes_text, strokes_to_text)
 from app.core.handwriting import (GlyphHandwritingEngine, HandwritingLibrary,
                                   HandwritingProfile, default_profiles)
 from app.core.page_render import render_page
@@ -27,7 +28,6 @@ def test_parse_strokes_text_rejects_odd_count():
 
 
 def test_glyph_fallback_for_unknown_char():
-    from app.core.glyphs import builtin_glyphs
     glyphs = builtin_glyphs()
     assert glyph_for("∑", glyphs) is UNKNOWN_GLYPH
     assert glyph_for("A", glyphs) is not UNKNOWN_GLYPH
@@ -127,16 +127,95 @@ def test_document_stats():
 
 
 def test_project_model_roundtrip(tmp_path):
-    model = ProjectModel(tmp_path / "project.json")
+    model = ProjectModel(path=tmp_path / "project.json")
     model.load()
     model.set_text("Текст проекта")
     model.set_paper(PaperSettings(format_key="a5", rotation_deg=180))
     model.set_seed(123)
 
-    second = ProjectModel(tmp_path / "project.json")
+    second = ProjectModel(path=tmp_path / "project.json")
     warning = second.load()
     assert warning is None
     assert second.data.text == "Текст проекта"
     assert second.data.paper.rotation_deg == 180
     assert second.data.seed == 123
     assert isinstance(second.data, ProjectData)
+
+
+# --- разворот (2 страницы рядом) ------------------------------------------
+def test_spread_settings_roundtrip_and_size():
+    settings = PaperSettings(format_key="a4", spread=True, spread_gap_mm=12)
+    restored = PaperSettings.from_dict(settings.to_dict())
+    assert restored.spread is True and restored.spread_gap_mm == 12
+    # разворот шире двух страниц на зазор; высота страницы не меняется
+    assert settings.layout_size() == (2 * 210 + 12, 297)
+    assert settings.sheet_size() == (432.0, 297.0)
+    single = PaperSettings(format_key="a4")
+    assert single.sheet_size() == (210.0, 297.0)
+
+
+def test_flow_moves_to_next_area_when_full():
+    profile = PROFILES["default"]
+    engine = GlyphHandwritingEngine(profile)
+    area_a = Rect(0, 0, 60, 40)   # узкая низкая колонка
+    area_b = Rect(70, 0, 60, 40)
+    placed = engine.flow(" ".join(["слово"] * 60), [area_a, area_b])
+    assert placed, "раскладка не должна быть пустой"
+    indices = [index for index, _line in placed]
+    # поток монотонный: сначала первая область, затем вторая
+    assert indices == sorted(indices)
+    assert min(indices) == 0 and max(indices) == 1
+    for index, line in placed:
+        area = (area_a, area_b)[index]
+        # непоследняя область: строки целиком внутри; последняя может
+        # переполняться вниз (как и одиночная страница)
+        if index < max(indices):
+            assert area.y <= line.baseline_y <= area.y + area.height
+        else:
+            assert line.baseline_y >= area.y
+
+
+def test_render_page_spread_left_then_right():
+    settings = PaperSettings(format_key="a4", spread=True, spread_gap_mm=10)
+    profile = PROFILES["default"]
+    long_text = " ".join(["слово"] * 400)
+    page = render_page(long_text, settings, profile, seed=3)
+    sheet = page.layout.sheet_rect()
+    assert math.isclose(sheet.width, 430.0)
+    assert page.strokes_bed
+    page_width = 210.0
+    xs = [x for stroke in page.strokes_bed for x, _y in stroke]
+    assert min(xs) < page_width, "есть текст на левой странице"
+    assert max(xs) > page_width + settings.spread_gap(), "есть текст на правой странице"
+    # все штрихи внутри разворота
+    assert min(xs) >= sheet.left - 1 and max(xs) <= sheet.right + 1
+
+
+def test_builtin_glyphs_have_sane_strokes():
+    for char, glyph in builtin_glyphs().items():
+        assert glyph.variants, f"глиф {char!r} без вариантов"
+        for variant in glyph.variants:
+            assert variant.strokes, f"глиф {char!r} с пустым вариантом"
+            for stroke in variant.strokes:
+                assert len(stroke) >= 2, f"глиф {char!r}: штрих короче 2 точек"
+                for x, y in stroke:
+                    assert -40 <= x <= glyph.advance + 40, f"глиф {char!r}: x={x}"
+                    assert -45 <= y <= 110, f"глиф {char!r}: y={y}"
+
+
+def test_fixed_glyphs_are_readable_shapes():
+    glyphs = builtin_glyphs()
+    # «e»: перекладина + дуга с разрывом внизу справа (не «тета»)
+    assert len(glyphs["e"].variants[0].strokes) == 2
+    # «6»: верхняя дуга + петля снизу
+    assert len(glyphs["6"].variants[0].strokes) == 2
+    # «9»: овал сверху + хвост с крючком до базовой линии
+    nine = glyphs["9"].variants[0].strokes
+    assert len(nine) == 2
+    tail_bottom = min(y for _x, y in nine[1])
+    assert tail_bottom <= 10, "хвост девятки должен доходить до базовой линии"
+    # «r»: дуга-плечо вместо ломаной
+    assert len(glyphs["r"].variants[0].strokes) == 2
+    # «t»: хвостик вправо внизу штриха
+    t_stroke = glyphs["t"].variants[0].strokes[0]
+    assert max(x for x, _y in t_stroke) > 22, "у «t» должен быть нижний крючок вправо"

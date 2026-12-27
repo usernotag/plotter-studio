@@ -11,7 +11,8 @@ from app.core.handwriting import HandwritingLibrary
 from app.core.page_render import RenderedPage, render_page
 from app.core.project import ProjectModel
 from app.ui.pages.base import Page
-from app.ui.widgets.common import button, combo, group, label, row, spin
+from app.ui.widgets.common import (LabeledSlider, button, combo, group, label,
+                                   row, spin)
 from app.ui.widgets.page_view import PageView
 
 
@@ -87,9 +88,16 @@ class PreviewPage(Page):
         self.speed_combo = combo(
             [("Медленно · 10 мм/с", 10.0), ("Обычно · 40 мм/с", 40.0),
              ("Быстро · 100 мм/с", 100.0), ("Очень быстро · 250 мм/с", 250.0)],
-            self._on_speed_changed)
-        self.speed_combo.setCurrentIndex(1)
+            self._on_speed_preset)
+        self.speed_combo.blockSignals(True)
+        self.speed_combo.setCurrentIndex(1)  # «Обычно · 40 мм/с» — как слайдер
+        self.speed_combo.blockSignals(False)
         animation.layout().addLayout(row(QLabel("Скорость:"), self.speed_combo))
+        # интерактивный слайдер скорости, синхронизирован со списком пресетов
+        self.speed_slider = LabeledSlider("Скорость, мм/с", 5.0, 300.0, 40.0, 5.0,
+                                          self._on_speed_slider, "{:.0f}")
+        animation.layout().addWidget(self.speed_slider)
+        animation.layout().addLayout(row(label("Прогресс воспроизведения", "muted")))
         self.progress = QProgressBar()
         self.progress.setTextVisible(False)
         animation.layout().addLayout(row(self.progress))
@@ -128,7 +136,7 @@ class PreviewPage(Page):
             return
         self.page = page
         self.view.set_page(page)
-        self.view.set_speed(self.speed_combo.currentData())
+        self.view.set_speed(self.speed_slider.value())
         self._refresh_info()
         self._refresh_profile_combo()
 
@@ -193,9 +201,22 @@ class PreviewPage(Page):
         self.view.stop()
         self.pause_button.setText("Пауза")
 
-    def _on_speed_changed(self, _index: int) -> None:
+    def _on_speed_preset(self, _index: int) -> None:
+        value = float(self.speed_combo.currentData())
+        self.speed_slider.set_value(value)  # вызовет _on_speed_slider
         if self.view is not None:
-            self.view.set_speed(self.speed_combo.currentData())
+            self.view.set_speed(value)
+
+    def _on_speed_slider(self, value: float) -> None:
+        if self.view is not None:
+            self.view.set_speed(value)
+        # подсвечиваем пресет, если значение на него попало
+        for index in range(self.speed_combo.count()):
+            if abs(float(self.speed_combo.itemData(index)) - value) < 1e-6:
+                self.speed_combo.blockSignals(True)
+                self.speed_combo.setCurrentIndex(index)
+                self.speed_combo.blockSignals(False)
+                break
 
     def _on_progress(self, fraction: float) -> None:
         self.progress.setValue(int(round(fraction * 100)))

@@ -242,42 +242,60 @@ class GlyphHandwritingEngine(HandwritingEngine):
     # --- раскладка --------------------------------------------------------
     def layout(self, text: str, area: Rect, size_mm: float | None = None,
                rng: random.Random | None = None) -> list[Line]:
+        """Строки в одной области (без переноса на следующую страницу)."""
+        return [line for _index, line in self.flow(text, [area], size_mm)]
+
+    def flow(self, text: str, areas: list[Rect], size_mm: float | None = None,
+             rng: random.Random | None = None) -> list[tuple[int, Line]]:
+        """Раскладка по нескольким областям (колонкам/страницам разворота).
+
+        Возвращает пары (индекс области, строка); текст идёт сплошным
+        потоком: сначала все строки первой области, затем второй и т.д.
+        """
         size = self.profile.size_mm if size_mm is None else size_mm
         line_height = size * self.profile.line_spacing
-        lines: list[Line] = []
+        placed: list[tuple[int, Line]] = []
+        if not areas:
+            return placed
+        index = 0
+        area = areas[0]
         y = area.y + size * 1.45
 
-        for index, paragraph in enumerate(text.split("\n")):
-            if index > 0:
+        for pindex, paragraph in enumerate(text.split("\n")):
+            if pindex > 0:
                 y += line_height * self.profile.paragraph_spacing
             if not paragraph.strip():
                 y += line_height
                 continue
-            y = self._wrap_paragraph(paragraph, area, size, line_height, y, lines)
-        return lines
+            current = ""
+            for word in paragraph.split(" "):
+                candidate = word if not current else current + " " + word
+                if current and self.measure(candidate, size) > area.width:
+                    index, area, y = self._flow_emit(
+                        placed, areas, index, area, y, current, size, line_height)
+                    current = word
+                    while len(current) > 1 and self.measure(current, size) > area.width:
+                        cut = len(current) - 1
+                        while cut > 1 and self.measure(current[:cut], size) > area.width:
+                            cut -= 1
+                        index, area, y = self._flow_emit(
+                            placed, areas, index, area, y, current[:cut], size, line_height)
+                        current = current[cut:]
+                else:
+                    current = candidate
+            if current:
+                index, area, y = self._flow_emit(
+                    placed, areas, index, area, y, current, size, line_height)
+        return placed
 
-    def _wrap_paragraph(self, paragraph: str, area: Rect, size: float,
-                        line_height: float, y: float, lines: list[Line]) -> float:
-        current = ""
-        for word in paragraph.split(" "):
-            candidate = word if not current else current + " " + word
-            if current and self.measure(candidate, size) > area.width:
-                y = self._emit(lines, current, y, area, size, line_height)
-                current = word
-                while len(current) > 1 and self.measure(current, size) > area.width:
-                    cut = len(current) - 1
-                    while cut > 1 and self.measure(current[:cut], size) > area.width:
-                        cut -= 1
-                    y = self._emit(lines, current[:cut], y, area, size, line_height)
-                    current = current[cut:]
-            else:
-                current = candidate
-        if current:
-            y = self._emit(lines, current, y, area, size, line_height)
-        return y
-
-    def _emit(self, lines: list[Line], text: str, y: float, area: Rect,
-              size: float, line_height: float) -> float:
+    def _flow_emit(self, placed: list[tuple[int, Line]], areas: list[Rect],
+                   index: int, area: Rect, y: float, text: str,
+                   size: float, line_height: float) -> tuple[int, Rect, float]:
+        # строка не помещается по высоте — переходим к следующей области
+        if y + size > area.y + area.height and index + 1 < len(areas):
+            index += 1
+            area = areas[index]
+            y = area.y + size * 1.45
         width = self.measure(text, size)
         if self.profile.alignment == "center":
             offset = (area.width - width) / 2.0
@@ -285,17 +303,25 @@ class GlyphHandwritingEngine(HandwritingEngine):
             offset = area.width - width
         else:
             offset = 0.0
-        lines.append(Line(text=text, baseline_y=y, offset_x=offset, width=width))
-        return y + line_height
+        placed.append((index, Line(text=text, baseline_y=y, offset_x=offset,
+                                   width=width)))
+        return index, area, y + line_height
 
     # --- вся страница -----------------------------------------------------
     def render(self, text: str, area: Rect, seed: int | None = None) -> list[Stroke]:
+        """Рендер текста в одной рабочей области."""
+        return self.render_flow(text, [area], seed=seed)
+
+    def render_flow(self, text: str, areas: list[Rect],
+                    seed: int | None = None) -> list[Stroke]:
+        """Рендер текста в нескольких областях (разворот: левая, затем правая)."""
         rng = random.Random(seed)
         size = self.profile.size_mm
         naturalness = self.profile.naturalness
         strokes: list[Stroke] = []
 
-        for line in self.layout(text, area, size, rng):
+        for area_index, line in self.flow(text, areas, size, rng):
+            area = areas[area_index]
             line_strokes = self.render_line(line.text, size, rng, start_x=line.offset_x)
             angle = math.radians(naturalness.intensity
                                  * naturalness.line_rotation_jitter * _rand(rng))

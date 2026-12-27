@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import random
 
 from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, Qt, Signal, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen
@@ -9,6 +10,7 @@ from PySide6.QtWidgets import QWidget
 
 from app.core.geometry import Rect
 from app.core.glyphs import Glyph
+from app.core.handwriting import X_HEIGHT_UNITS, _rand
 from app.core.page_render import RenderedPage
 from app.core.paper import PaperLayout, PaperSettings
 from app.core.toolpath import Stroke
@@ -78,11 +80,13 @@ class GlyphCanvas(StrokeCanvas):
         self.setMinimumSize(120, 120)
         self.glyph: Glyph | None = None
         self.variant_index = 0
+        self.char = ""
         self.line_color = QColor(theme.TEXT)
 
-    def set_glyph(self, glyph: Glyph, variant_index: int = 0) -> None:
+    def set_glyph(self, glyph: Glyph, variant_index: int = 0, char: str = "") -> None:
         self.glyph = glyph
         self.variant_index = variant_index
+        self.char = char
         if glyph is None or not glyph.variants:
             self._strokes = []
             self._bounds = Rect(0, -25, 50, 80)
@@ -90,6 +94,54 @@ class GlyphCanvas(StrokeCanvas):
             variant = glyph.variants[variant_index % len(glyph.variants)]
             self._strokes = [list(stroke) for stroke in variant.strokes]
             self._bounds = _stroke_bounds(self._strokes) or Rect(0, -25, 50, 80)
+        self.update()
+
+    def set_glyph_live(self, naturalness, char: str = "") -> None:
+        """«Живой» предпросмотр: глиф с текущими параметрами естественности.
+
+        Дрожание детерминированное (сид зависит от символа), поэтому при
+        движении ползунков картинка меняется согласованно.
+        """
+        rng = random.Random(f"preview:{char or self.char}")
+        glyph = self.glyph
+        if glyph is None or not glyph.variants:
+            return
+        variant = glyph.variants[self.variant_index % len(glyph.variants)]
+        intensity = naturalness.intensity
+        size_scale = 1.0 + intensity * naturalness.size_jitter * _rand(rng)
+        prop_scale = 1.0 + intensity * naturalness.proportion_jitter * _rand(rng)
+        slant = math.radians(naturalness.slant_deg
+                             + intensity * naturalness.slant_jitter * _rand(rng))
+        rotation = math.radians(intensity * naturalness.rotation_jitter * _rand(rng))
+        dx = intensity * naturalness.x_jitter * X_HEIGHT_UNITS * _rand(rng)
+        dy = intensity * naturalness.baseline_jitter * X_HEIGHT_UNITS * _rand(rng)
+
+        cos_r, sin_r = math.cos(rotation), math.sin(rotation)
+        tan_s = math.tan(slant)
+        center_x = glyph.advance * size_scale * prop_scale / 2.0
+        center_y = (X_HEIGHT_UNITS / 2.0) * size_scale
+
+        strokes: list[Stroke] = []
+        for stroke in variant.strokes:
+            points: Stroke = []
+            for gx, gy in stroke:
+                px = gx * size_scale * prop_scale
+                py = gy * size_scale
+                px += py * tan_s
+                px -= center_x
+                py -= center_y
+                rx = px * cos_r - py * sin_r + center_x
+                ry = px * sin_r + py * cos_r + center_y
+                points.append((rx + dx, ry + dy))  # ось Y вверх, базовая линия y=0
+            if len(points) >= 2:
+                strokes.append(points)
+        self._strokes = strokes
+        bounds = _stroke_bounds(strokes) or Rect(0, -25, 50, 80)
+        left = min(bounds.x, 0.0)
+        right = max(bounds.x + bounds.width, glyph.advance * size_scale * prop_scale)
+        top = max(bounds.y + bounds.height, X_HEIGHT_UNITS)
+        bottom = min(bounds.y, -22.0)
+        self._bounds = Rect(left, bottom, right - left, top - bottom)
         self.update()
 
     def paintEvent(self, _event) -> None:
@@ -255,22 +307,31 @@ class PageView(StrokeCanvas):
         painter.setPen(QPen(QColor("#c9c4b8"), 1))
         painter.drawRect(QRectF(x, y, rect.width * transform[0], rect.height * transform[0]))
 
-        painter.setPen(QPen(QColor("#d8dee9"), 1))
+        painter.setPen(QPen(QColor("#9aa8c0"), 1))  # контрастная сетка/линейка
         for a, b in self.layout.background_segments():
             painter.drawLine(self._map(a, transform), self._map(b, transform))
 
-        margin_line = self.layout.margin_line()
-        if margin_line:
-            painter.setPen(QPen(QColor("#e0a3a3"), 1, Qt.DashLine))
+        painter.setPen(QPen(QColor("#d47070"), 1, Qt.DashLine))
+        for margin_line in self.layout.margin_lines():
             painter.drawLine(self._map(margin_line[0], transform),
                              self._map(margin_line[1], transform))
 
         if self.layout.settings.show_margin_frame:
-            painter.setPen(QPen(QColor("#b9c2d4"), 1, Qt.DashLine))
-            polygon = self.layout.work_polygon()
-            points = [self._map(point, transform) for point in polygon]
-            for a, b in zip(points, points[1:] + points[:1]):
-                painter.drawLine(a, b)
+            painter.setPen(QPen(QColor("#8f9cb8"), 1, Qt.DashLine))
+            for polygon in self.layout.work_polygons():
+                points = [self._map(point, transform) for point in polygon]
+                for a, b in zip(points, points[1:] + points[:1]):
+                    painter.drawLine(a, b)
+
+        # границы страниц (при развороте их две)
+        if len(self.layout.page_rects()) > 1:
+            painter.setBrush(Qt.NoBrush)  # не перекрывать сетку и рамки заливкой
+            painter.setPen(QPen(QColor("#b0aa9c"), 1))
+            for rect in self.layout.page_rects():
+                x = transform[1] + rect.x * transform[0]
+                y = transform[2] + rect.y * transform[0]
+                painter.drawRect(QRectF(x, y, rect.width * transform[0],
+                                        rect.height * transform[0]))
 
     def _draw_path(self, painter: QPainter, transform) -> None:
         if self.show_plan and self._total > 0:

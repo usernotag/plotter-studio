@@ -42,15 +42,20 @@ class RenderedPage:
 
 def render_page(text: str, paper: PaperSettings, profile: HandwritingProfile,
                 origin: Point = (0.0, 0.0), seed: int = 1) -> RenderedPage:
-    """Рендерит текст в рабочей области листа.
+    """Рендерит текст в рабочей области листа (или разворота).
 
     Поворот листа применяется к уже отрендеренным локальным штрихам,
     поэтому на столе страница выглядит повёрнутой вместе с листом.
+    В режиме разворота текст идёт сплошным потоком: сначала левая
+    страница, затем правая.
     """
     layout = PaperLayout(paper, origin)
-    area = paper.work_rect()
     engine = GlyphHandwritingEngine(profile)
-    strokes_local = engine.render(text, area, seed=seed)
+    if paper.spread:
+        areas = layout.work_areas()
+        strokes_local = engine.render_flow(text, areas, seed=seed)
+    else:
+        strokes_local = engine.render(text, paper.work_rect(), seed=seed)
     strokes_bed = [[layout.local_to_bed(x, y) for x, y in stroke]
                    for stroke in strokes_local]
     return RenderedPage(

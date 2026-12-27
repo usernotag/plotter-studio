@@ -57,14 +57,35 @@ class PaperSettings:
     grid_step_mm: float = 5.0
     ruled_step_mm: float = 7.0
     show_margin_frame: bool = True
+    spread: bool = False            # разворот: две страницы рядом на одном листе
+    spread_gap_mm: float = 10.0     # зазор между страницами разворота
 
     # --- размеры ----------------------------------------------------------
     def base_size(self) -> tuple[float, float]:
-        """Размер листа в книжной ориентации (ширина, высота)."""
+        """Размер ОДНОЙ страницы в книжной ориентации (ширина, высота)."""
         if self.format_key == "custom":
             return (self.custom_width_mm, self.custom_height_mm)
         fmt = format_by_key(self.format_key)
         return (fmt.width_mm, fmt.height_mm)
+
+    def layout_size(self) -> tuple[float, float]:
+        """Габарит локальной системы: разворот (2 страницы + зазор) или лист."""
+        width, height = self.base_size()
+        if self.spread:
+            width = width * 2 + max(0.0, self.spread_gap_mm)
+        return (width, height)
+
+    def spread_gap(self) -> float:
+        return max(0.0, self.spread_gap_mm) if self.spread else 0.0
+
+    def page_rects(self) -> list[Rect]:
+        """Прямоугольники страниц в локальных координатах (1 или 2 шт.)."""
+        width, height = self.base_size()
+        if not self.spread:
+            return [Rect(0.0, 0.0, width, height)]
+        gap = self.spread_gap()
+        return [Rect(0.0, 0.0, width, height),
+                Rect(width + gap, 0.0, width, height)]
 
     @property
     def orientation(self) -> str:
@@ -81,8 +102,8 @@ class PaperSettings:
         return "Альбомная перевёрнутая · 270°"
 
     def sheet_size(self) -> tuple[float, float]:
-        """Габарит листа на столе с учётом поворота (ширина, высота)."""
-        width, height = self.base_size()
+        """Габарит на столе с учётом поворота (ширина, высота)."""
+        width, height = self.layout_size()
         if self.rotation_deg in (90, 270):
             return (height, width)
         return (width, height)
@@ -120,6 +141,8 @@ class PaperSettings:
             errors.append("размер клетки должен быть больше нуля")
         if self.ruled_step_mm <= 0:
             errors.append("шаг линеек должен быть больше нуля")
+        if self.spread_gap_mm < 0:
+            errors.append("зазор разворота не может быть отрицательным")
         return errors
 
     # --- сохранение -------------------------------------------------------
@@ -168,8 +191,8 @@ class PaperLayout:
         return Rect(self.origin_mm[0], self.origin_mm[1], self.width, self.height)
 
     def base_size(self) -> tuple[float, float]:
-        """Размер листа в книжной ориентации (без учёта поворота)."""
-        return self.settings.base_size()
+        """Габарит локальной системы (без учёта поворота): лист или разворот."""
+        return self.settings.layout_size()
 
     # --- преобразования ---------------------------------------------------
     def local_to_bed(self, u: float, v: float) -> Point:
@@ -202,15 +225,44 @@ class PaperLayout:
         return (u, v)
 
     # --- области ---------------------------------------------------------
-    def work_polygon(self) -> list[Point]:
-        """Рабочая область (внутри полов) в координатах стола."""
+    def page_rects(self) -> list[Rect]:
+        """Страницы (1 или 2 при развороте) в координатах стола."""
+        result: list[Rect] = []
+        for rect in self.settings.page_rects():
+            corners = [(rect.left, rect.top), (rect.right, rect.top),
+                       (rect.right, rect.bottom), (rect.left, rect.bottom)]
+            points = [self.local_to_bed(u, v) for u, v in corners]
+            xs = [p[0] for p in points]
+            ys = [p[1] for p in points]
+            result.append(Rect(min(xs), min(ys), max(xs) - min(xs),
+                               max(ys) - min(ys)))
+        return result
+
+    def _page_work_rects(self) -> list[Rect]:
+        """Рабочие области каждой страницы в локальных координатах."""
         work = self.settings.work_rect()
-        corners = [(work.left, work.top), (work.right, work.top),
-                   (work.right, work.bottom), (work.left, work.bottom)]
-        return [self.local_to_bed(u, v) for u, v in corners]
+        return [Rect(rect.x + work.x, work.y, work.width, work.height)
+                for rect in self.settings.page_rects()]
+
+    def work_polygons(self) -> list[list[Point]]:
+        """Рабочие области (по одной на страницу) в координатах стола."""
+        polygons: list[list[Point]] = []
+        for work in self._page_work_rects():
+            corners = [(work.left, work.top), (work.right, work.top),
+                       (work.right, work.bottom), (work.left, work.bottom)]
+            polygons.append([self.local_to_bed(u, v) for u, v in corners])
+        return polygons
+
+    def work_polygon(self) -> list[Point]:
+        """Рабочая область первой страницы в координатах стола."""
+        return self.work_polygons()[0]
+
+    def work_areas(self) -> list[Rect]:
+        """Рабочие области страниц в локальных координатах (для раскладки текста)."""
+        return self._page_work_rects()
 
     def margin_polygon(self) -> list[Point]:
-        """Прямоугольник полей в координатах стола."""
+        """Габарит листа/разворота в координатах стола."""
         width, height = self.base_size()
         corners = [(0, 0), (width, 0), (width, height), (0, height)]
         return [self.local_to_bed(u, v) for u, v in corners]
@@ -238,9 +290,15 @@ class PaperLayout:
                 y += step
         return segments
 
-    def margin_line(self) -> tuple[Point, Point] | None:
-        """Вертикальная линия поля (для тетрадной линейки)."""
+    def margin_lines(self) -> list[tuple[Point, Point]]:
+        """Вертикальные линии полей (для тетрадной линейки), по странице на строку."""
         if self.settings.background != "ruled":
-            return None
-        work = self.settings.work_rect()
-        return (self.local_to_bed(work.left, 0), self.local_to_bed(work.left, self.base_height))
+            return []
+        height = self.base_size()[1]
+        return [(self.local_to_bed(work.left, 0), self.local_to_bed(work.left, height))
+                for work in self._page_work_rects()]
+
+    def margin_line(self) -> tuple[Point, Point] | None:
+        """Вертикальная линия поля первой страницы (для совместимости)."""
+        lines = self.margin_lines()
+        return lines[0] if lines else None
